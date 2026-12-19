@@ -1,0 +1,20 @@
+{
+  "name": "pmo_paymos",
+  "description": "Accept stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT in Textpattern CMS via Paymos.",
+  "version": "1.0.0",
+  "type": 1,
+  "author": "Paymos Labs",
+  "author_uri": "https://paymos.io",
+  "order": 4,
+  "flags": 3,
+  "help": {
+    "file": [
+      "./README.textile"
+    ]
+  },
+  "code": {
+    "file": [
+      "./pmo_paymos.php"
+    ]
+  }
+}

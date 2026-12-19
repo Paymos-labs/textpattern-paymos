@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, mbstring, zlib
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            php -l "$file"
+          done < <(find . -type f -name '*.php' -print0)
+
+      - name: Validate JSON manifest and conformance fixtures
+        run: |
+          php -r '
+            foreach (["manifest.json", "tests/fixtures/contract.json"] as $f) {
+              json_decode((string) file_get_contents($f), true, 64, JSON_THROW_ON_ERROR);
+            }
+            echo "Validated JSON files cleanly.\n";
+          '
+
+      - name: Verify deterministic dist/pmo_paymos.txt and dist/pmo_paymos.php
+        run: |
+          php scripts/build_dist.php --check
+          php -r '
+            $raw = (string) file_get_contents("dist/pmo_paymos.txt");
+            $stripped = preg_replace("/^#.*$/m", "", $raw);
+            $bin = base64_decode(trim((string) $stripped), true);
+            if (!is_string($bin) || strncmp($bin, "\x1F\x8B", 2) !== 0) {
+              fwrite(STDERR, "Invalid gzip payload in dist/pmo_paymos.txt\n");
+              exit(1);
+            }
+            $inflated = gzinflate(substr($bin, 10));
+            $decoded = unserialize((string) $inflated, ["allowed_classes" => false]);
+            if (!is_array($decoded) || ($decoded["md5"] ?? "") !== md5((string) ($decoded["code"] ?? ""))) {
+              fwrite(STDERR, "MD5 verification failed on extracted Textpattern plugin code\n");
+              exit(1);
+            }
+            $tmp = sys_get_temp_dir() . "/pmo_paymos_extracted.php";
+            file_put_contents($tmp, "<?php\n" . $decoded["code"]);
+            exec(escapeshellarg(PHP_BINARY) . " -l " . escapeshellarg($tmp), $out, $rc);
+            unlink($tmp);
+            if ($rc !== 0) {
+              fwrite(STDERR, implode("\n", $out) . "\n");
+              exit(1);
+            }
+            echo "Extracted Textpattern plugin code passed php -l cleanly.\n";
+          '
+
+      - name: Run zero-dependency test suite and 20/20 conformance vectors
+        run: php tests/run_tests.php

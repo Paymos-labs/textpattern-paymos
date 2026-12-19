@@ -1,0 +1,74 @@
+h1. pmo_paymos — Paymos Crypto Payments for Textpattern CMS
+
+Zero-dependency PHP 8.1+ plugin for Textpattern CMS 4.8+ integrating "Paymos":https://paymos.io, a custodial crypto payment processor with unified double-entry merchant balances per asset.
+
+h2. Supported assets and networks
+
+* *4 stablecoins*: @USDT@, @USDC@, @USD1@, @DAI@ (2 invoice decimal places)
+* *1 gold-backed asset*: @XAUT@ (6 invoice decimal places)
+* *13 mainnet deposit networks*: @TRC20@, @ERC20@, @BEP20@, @POLYGON@, @ARBITRUM@, @OPTIMISM@, @BASE@, @TON@, @AVAX@, @SOL@, @NEAR@, @SUI@, @PLASMA@
+* *11 mainnet withdrawal networks*: @NEAR@ and @SUI@ are deposit-only
+* *45 ISO 4217 fiat pricing currencies*: 4 zero-decimal (@JPY@, @KRW@, @VND@, @CLP@), 2 three-decimal (@BHD@, @KWD@), and 39 two-decimal currencies
+
+h2. Pricing
+
+* *Incoming processing*: 1.0% standard per settled incoming transfer (configurable 0–100% payer pass-through); reduced down to 0.3% on request for high-volume merchants.
+* *Withdrawals*: 0% Paymos withdrawal commission (disclosed subsidised network fee only).
+* Self-serve onboarding with no KYC/KYB gating Sandbox or Production at sign-up. See "Paymos Pricing":https://paymos.io/pricing.
+
+h2. Configuration
+
+Open *Admin → Plugins → pmo_paymos → Options* and configure:
+
+* *Paymos API Key*: Payment key (@pk_test_*@ for Sandbox or @pk_live_*@ for Production). Both environments share @https://api.paymos.io@.
+* *Paymos API Secret*: HMAC-SHA256 signing secret (stored in hidden preferences and never echoed back into HTML inputs).
+* *Project ID*: Default Paymos project identifier (e.g. @prj_...@).
+* *Webhook Secret* and optional *Previous Webhook Secret*: Signing secrets (@whsec_...@) used to verify @X-Webhook-Signature@ headers in constant time.
+* *Webhook Endpoint Path*: Relative path on your Textpattern site that receives Paymos webhook @POST@ requests (default @/paymos/webhook@).
+
+h2. Tags
+
+h3. @<txp:pmo_paymos_button />@
+
+Renders a strictly validated, HTML-escaped Hosted Checkout CTA link pointing only to @https://checkout.paymos.io/invoice/{id}@ or @https://pay.paymos.io/i/{id}@.
+
+bc. <txp:pmo_paymos_button invoice="inv_74BPZFhr9qy9Uz2fbRkdJX" />
+<txp:pmo_paymos_button invoice="inv_74BPZFhr9qy9Uz2fbRkdJX" label="Pay 25 USD" class="cta-primary" />
+<txp:pmo_paymos_button url="https://checkout.paymos.io/invoice/inv_74BPZFhr9qy9Uz2fbRkdJX" />
+<txp:pmo_paymos_button invoice="inv_74BPZFhr9qy9Uz2fbRkdJX">Pay Now</txp:pmo_paymos_button>
+
+Attributes:
+
+* @invoice@: Paymos invoice identifier (@^[A-Za-z0-9_-]{1,128}$@). Mutually exclusive with @url@.
+* @url@: Full Paymos hosted checkout URL (@https://checkout.paymos.io/invoice/{id}@ or @https://pay.paymos.io/i/{id}@). Mutually exclusive with @invoice@.
+* @label@: Button text (default: plugin preference @Pay with Paymos@; enclosing tag content overrides @label@ when non-empty).
+* @class@: Optional space-separated CSS classes appended to @pmo-paymos-btn@.
+* @id@: Optional safe HTML @id@ attribute.
+* @target@: @_blank@ (default, paired with @rel="noopener noreferrer"@) or @_self@.
+
+h3. @<txp:pmo_paymos_style />@
+
+Outputs minimal scoped CSS for @.pmo-paymos-btn@ inside your page @<head>@.
+
+bc. <txp:pmo_paymos_style />
+
+h2. Handling Verified Webhooks
+
+With load order @4@, @pmo_paymos@ runs a two-phase @pretext@ flow: at @pre=1@, matched webhook paths set @$GLOBALS['pretext']['feed'] = 'pmo_paymos'@ and return without exiting so Textpattern skips @handle_lastmod()@ while still loading regular @order = 5..9@ companion plugins; at @pre=0@ (post-plugin-load), @pmo_paymos_webhook_dispatch@ verifies @X-Webhook-Signature@, invokes @pmo_paymos.webhook@, emits the HTTP response, and exits.
+
+Register a Textpattern callback for @pmo_paymos.webhook@ (with step matching any of the 18 Paymos event types, or empty step for all events):
+
+bc. register_callback(function ($event, $step, $payload) {
+    if ($step === 'invoice.paid') {
+        $invoiceId = (string) ($payload['data']['invoice_id'] ?? '');
+        // Fulfill order idempotently using $payload['event_id'] and $invoiceId
+    }
+}, 'pmo_paymos.webhook');
+
+h2. Documentation
+
+* "Paymos Overview":https://paymos.io/docs/overview
+* "Webhook Verification":https://paymos.io/docs/webhooks/verify
+* "Supported Currencies":https://paymos.io/docs/supported-currencies
+* "Sandbox Testing":https://paymos.io/docs/testing
+* "Error Codes":https://paymos.io/docs/errors/codes
