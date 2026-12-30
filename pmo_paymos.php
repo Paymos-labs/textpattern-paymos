@@ -1600,6 +1600,38 @@ if (!class_exists('PmoPaymosWebhook', false)) {
             ];
         }
 
+        public static function inferApiKeyIsTest(?string $apiKey): ?bool
+        {
+            if (!is_string($apiKey)) {
+                return null;
+            }
+            $trimmed = trim($apiKey);
+            if (str_starts_with($trimmed, 'pk_live_') || str_starts_with($trimmed, 'rk_live_')) {
+                return false;
+            }
+            if (str_starts_with($trimmed, 'pk_test_') || str_starts_with($trimmed, 'rk_test_')) {
+                return true;
+            }
+
+            return null;
+        }
+
+        public static function inferWebhookSecretIsTest(?string $secret): ?bool
+        {
+            if (!is_string($secret)) {
+                return null;
+            }
+            $trimmed = trim($secret);
+            if (str_starts_with($trimmed, 'whsec_live_')) {
+                return false;
+            }
+            if (str_starts_with($trimmed, 'whsec_test_')) {
+                return true;
+            }
+
+            return null;
+        }
+
         public static function verify(
             string $rawBody,
             string $signatureHeader,
@@ -1608,22 +1640,43 @@ if (!class_exists('PmoPaymosWebhook', false)) {
             int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
             ?int $now = null
         ): bool {
+            return self::verifyInternal(
+                $rawBody,
+                $signatureHeader,
+                $secret,
+                $previousSecret,
+                $toleranceSeconds,
+                $now
+            ) !== null;
+        }
+
+        /**
+         * @return list<string>|null Matched signing secret(s) on success, or null on verification failure.
+         */
+        private static function verifyInternal(
+            string $rawBody,
+            string $signatureHeader,
+            string $secret,
+            ?string $previousSecret = null,
+            int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
+            ?int $now = null
+        ): ?array {
             if ($toleranceSeconds <= 0 || $toleranceSeconds > self::MAX_TOLERANCE_SECONDS) {
-                return false;
+                return null;
             }
 
             $currentTime = $now ?? time();
             if ($currentTime <= 0) {
-                return false;
+                return null;
             }
 
             if (strlen($rawBody) > self::MAX_BODY_BYTES || preg_match('//u', $rawBody) !== 1) {
-                return false;
+                return null;
             }
 
             $parsed = self::parseHeader($signatureHeader);
             if ($parsed === null) {
-                return false;
+                return null;
             }
 
             $secrets = self::collectActiveSecrets($secret, $previousSecret);
@@ -1636,16 +1689,26 @@ if (!class_exists('PmoPaymosWebhook', false)) {
             $signedPayload = $timestamp . '.' . $rawBody;
 
             $matched = 0;
+            $matchedSecrets = [];
             foreach ($evalSecrets as $activeSecret) {
                 $expected = hash_hmac('sha256', $signedPayload, $activeSecret);
+                $secretMatched = false;
                 foreach ($signatures as $candidate) {
                     if (hash_equals($expected, $candidate)) {
                         $matched |= 1;
+                        $secretMatched = true;
                     }
+                }
+                if ($secretMatched && $hasConfiguredSecrets) {
+                    $matchedSecrets[] = $activeSecret;
                 }
             }
 
-            return $hasConfiguredSecrets && $withinWindow && ($matched === 1);
+            if (!$hasConfiguredSecrets || !$withinWindow || $matched !== 1) {
+                return null;
+            }
+
+            return $matchedSecrets;
         }
 
         /**
@@ -1662,7 +1725,40 @@ if (!class_exists('PmoPaymosWebhook', false)) {
             ?int $now = null,
             array $allowedVersions = [1, 2]
         ): array {
-            if (!self::verify($rawBody, $signatureHeader, $secret, $previousSecret, $toleranceSeconds, $now)) {
+            return self::verifyAndDecodeWithMatchedSecrets(
+                $rawBody,
+                $signatureHeader,
+                $secret,
+                $previousSecret,
+                $toleranceSeconds,
+                $now,
+                $allowedVersions
+            )['event'];
+        }
+
+        /**
+         * @param list<int> $allowedVersions
+         * @return array{event:array<string, mixed>, matched_secrets:list<string>}
+         * @throws \RuntimeException
+         */
+        public static function verifyAndDecodeWithMatchedSecrets(
+            string $rawBody,
+            string $signatureHeader,
+            string $secret,
+            ?string $previousSecret = null,
+            int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
+            ?int $now = null,
+            array $allowedVersions = [1, 2]
+        ): array {
+            $matchedSecrets = self::verifyInternal(
+                $rawBody,
+                $signatureHeader,
+                $secret,
+                $previousSecret,
+                $toleranceSeconds,
+                $now
+            );
+            if ($matchedSecrets === null) {
                 throw new \RuntimeException('Webhook signature verification failed.', 401);
             }
 
@@ -1709,7 +1805,66 @@ if (!class_exists('PmoPaymosWebhook', false)) {
                 throw new \RuntimeException('Webhook payload requires an object data field.', 400);
             }
 
-            return $decoded;
+            return [
+                'event'           => $decoded,
+                'matched_secrets' => $matchedSecrets,
+            ];
+        }
+
+        /**
+         * Enforce fail-closed environment parity across configured API key, matched webhook secret
+         * prefix (whsec_live_ / whsec_test_), and strict boolean data.is_test.
+         *
+         * @param array<string, mixed> $event
+         * @param list<string>         $matchedSecrets
+         * @throws \RuntimeException Code 403 on environment mismatch or conflicting credentials.
+         */
+        public static function assertEnvironmentParity(
+            array $event,
+            array $matchedSecrets = [],
+            ?string $apiKey = null
+        ): void {
+            /** @var list<bool> $expectations */
+            $expectations = [];
+
+            $apiKeyIsTest = self::inferApiKeyIsTest($apiKey);
+            if ($apiKeyIsTest !== null) {
+                $expectations[] = $apiKeyIsTest;
+            }
+
+            foreach ($matchedSecrets as $secret) {
+                $secretIsTest = self::inferWebhookSecretIsTest($secret);
+                if ($secretIsTest !== null) {
+                    $expectations[] = $secretIsTest;
+                }
+            }
+
+            if ($expectations === []) {
+                return;
+            }
+
+            $expectedIsTest = $expectations[0];
+            foreach ($expectations as $item) {
+                if ($item !== $expectedIsTest) {
+                    throw new \RuntimeException(
+                        'Webhook environment does not match configured Paymos environment.',
+                        403
+                    );
+                }
+            }
+
+            $data = $event['data'] ?? null;
+            if (
+                !is_array($data)
+                || !array_key_exists('is_test', $data)
+                || !is_bool($data['is_test'])
+                || $data['is_test'] !== $expectedIsTest
+            ) {
+                throw new \RuntimeException(
+                    'Webhook payload environment does not match configured Paymos environment.',
+                    403
+                );
+            }
         }
 
         /**
@@ -3112,6 +3267,17 @@ if (!class_exists('PmoPaymosPlugin', false)) {
                 }
             }
 
+            $apiKeyIsTest = PmoPaymosWebhook::inferApiKeyIsTest($apiKey);
+            $primaryWhIsTest = PmoPaymosWebhook::inferWebhookSecretIsTest($resolvedSecrets['pmo_paymos_webhook_secret']);
+            $prevWhIsTest = PmoPaymosWebhook::inferWebhookSecretIsTest($resolvedSecrets['pmo_paymos_prev_webhook_secret']);
+            if (
+                ($apiKeyIsTest !== null && $primaryWhIsTest !== null && $apiKeyIsTest !== $primaryWhIsTest)
+                || ($apiKeyIsTest !== null && $prevWhIsTest !== null && $apiKeyIsTest !== $prevWhIsTest)
+                || ($primaryWhIsTest !== null && $prevWhIsTest !== null && $primaryWhIsTest !== $prevWhIsTest)
+            ) {
+                return ['ok' => false, 'message' => $this->txt('pmo_paymos_err_env_mismatch', 'Webhook secret environment prefix (whsec_live_* / whsec_test_*) conflicts with configured API key environment.')];
+            }
+
             $this->setPref('pmo_paymos_api_key', $apiKey, 10);
             $this->setPref('pmo_paymos_api_secret', $resolvedSecrets['pmo_paymos_api_secret'], 20);
             $this->setPref('pmo_paymos_project_id', $projectId, 30);
@@ -3432,6 +3598,7 @@ if (!class_exists('PmoPaymosPlugin', false)) {
             }
 
             $signatureHeader = PmoPaymosWebhook::extractSignatureHeader($headers);
+            $apiKey = $this->getPref('pmo_paymos_api_key', '');
             $primarySecret = $this->getPref('pmo_paymos_webhook_secret', '');
             $previousSecret = $this->getPref('pmo_paymos_prev_webhook_secret', '');
             $toleranceRaw = $this->getPref('pmo_paymos_webhook_tolerance', (string) PmoPaymosWebhook::DEFAULT_TOLERANCE_SECONDS);
@@ -3459,7 +3626,7 @@ if (!class_exists('PmoPaymosPlugin', false)) {
             }
 
             try {
-                $event = PmoPaymosWebhook::verifyAndDecode(
+                $verified = PmoPaymosWebhook::verifyAndDecodeWithMatchedSecrets(
                     $rawBody,
                     $signatureHeader,
                     $primarySecret,
@@ -3467,6 +3634,8 @@ if (!class_exists('PmoPaymosPlugin', false)) {
                     $effectiveTolerance,
                     $effectiveNow
                 );
+                $event = $verified['event'];
+                PmoPaymosWebhook::assertEnvironmentParity($event, $verified['matched_secrets'], $apiKey);
             } catch (\Throwable $e) {
                 if ($e->getCode() === 401) {
                     $problem = PmoPaymosSecurity::problemResponse(
@@ -3474,6 +3643,13 @@ if (!class_exists('PmoPaymosPlugin', false)) {
                         'invalid_signature',
                         'Webhook signature verification failed.',
                         'Unauthorized'
+                    );
+                } elseif ($e->getCode() === 403) {
+                    $problem = PmoPaymosSecurity::problemResponse(
+                        403,
+                        'environment_mismatch',
+                        'Webhook payload environment does not match configured Paymos environment.',
+                        'Forbidden'
                     );
                 } else {
                     $problem = PmoPaymosSecurity::problemResponse(

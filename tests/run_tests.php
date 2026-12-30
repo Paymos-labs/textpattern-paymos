@@ -922,6 +922,121 @@ runTest('http webhook: framing, content-type, zero-oracle 401, RFC 9457, bounded
     $_SERVER = $origServer;
 });
 
+runTest('http webhook: environment parity (api_key vs whsec_live_/whsec_test_ + strict boolean data.is_test)', static function (): void {
+    $now = 1700000000;
+    $plugin = new PmoPaymosPlugin([
+        'pmo_paymos_api_key'             => 'pk_live_txp_prod',
+        'pmo_paymos_webhook_secret'      => 'whsec_live_txp_primary',
+        'pmo_paymos_prev_webhook_secret' => 'whsec_test_txp_conflict',
+        'pmo_paymos_webhook_path'        => '/paymos/webhook',
+        'pmo_paymos_webhook_tolerance'   => '300',
+    ]);
+
+    $callbacks = [];
+    $badBodies = [
+        'sandbox_bool' => '{"event_id":"evt_txpenv_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}',
+        'missing_flag' => '{"event_id":"evt_txpenv_2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_2"}}',
+        'null_flag'    => '{"event_id":"evt_txpenv_3","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_3","is_test":null}}',
+        'string_flag'  => '{"event_id":"evt_txpenv_4","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_4","is_test":"false"}}',
+        'int_flag'     => '{"event_id":"evt_txpenv_5","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_5","is_test":0}}',
+    ];
+
+    foreach ($badBodies as $case => $body) {
+        $resp = $plugin->processWebhookRequest(
+            'POST',
+            $body,
+            [
+                'Content-Type'        => 'application/json',
+                'X-Webhook-Signature' => PmoPaymosWebhook::sign($body, 'whsec_live_txp_primary', $now),
+            ],
+            $now,
+            static function (array $ev) use (&$callbacks): void {
+                $callbacks[] = $ev['event_id'];
+            }
+        );
+        assertSame(403, $resp['status'], "Textpattern {$case} rejected with 403");
+        assertSame('application/problem+json; charset=utf-8', $resp['headers']['Content-Type'], "Textpattern {$case} problem+json");
+        assertSame('nosniff', $resp['headers']['X-Content-Type-Options'], "Textpattern {$case} nosniff");
+        assertSame('no-store', $resp['headers']['Cache-Control'], "Textpattern {$case} no-store");
+        $problem = json_decode($resp['body'], true, 16, JSON_THROW_ON_ERROR);
+        assertSame('environment_mismatch', $problem['code'] ?? null, "Textpattern {$case} code=environment_mismatch");
+    }
+
+    // Conflicting matched whsec_test_* secret against pk_live_* -> 403 even with is_test=false
+    $liveBody = '{"event_id":"evt_txpenv_6","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_6","is_test":false}}';
+    $conflictResp = $plugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => PmoPaymosWebhook::sign($liveBody, 'whsec_test_txp_conflict', $now),
+        ],
+        $now,
+        static function (array $ev) use (&$callbacks): void {
+            $callbacks[] = $ev['event_id'];
+        }
+    );
+    assertSame(403, $conflictResp['status'], 'conflicting whsec_test_* returns 403');
+    assertSame(0, count($callbacks), 'no callback invoked on environment_mismatch');
+
+    // Valid live delivery (pk_live_* + whsec_live_* + is_test=false) -> 200 and callback invoked
+    $okResp = $plugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => PmoPaymosWebhook::sign($liveBody, 'whsec_live_txp_primary', $now),
+        ],
+        $now,
+        static function (array $ev) use (&$callbacks): void {
+            $callbacks[] = $ev['event_id'];
+        }
+    );
+    assertSame(200, $okResp['status'], 'matching live webhook returns 200');
+    assertSame(['evt_txpenv_6'], $callbacks, 'callback received verified live event');
+
+    // Standalone whsec_test_* without api_key rejects is_test=false and accepts is_test=true
+    $sandboxPlugin = new PmoPaymosPlugin([
+        'pmo_paymos_webhook_secret'    => 'whsec_test_txp_only',
+        'pmo_paymos_webhook_path'      => '/paymos/webhook',
+        'pmo_paymos_webhook_tolerance' => '300',
+    ]);
+    $wrongSbxResp = $sandboxPlugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => PmoPaymosWebhook::sign($liveBody, 'whsec_test_txp_only', $now),
+        ],
+        $now
+    );
+    assertSame(403, $wrongSbxResp['status'], 'whsec_test_* standalone rejects is_test=false with 403');
+
+    $sandboxBody = '{"event_id":"evt_txpenv_7","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_7","is_test":true}}';
+    $okSbxResp = $sandboxPlugin->processWebhookRequest(
+        'POST',
+        $sandboxBody,
+        [
+            'Content-Type'        => 'application/json',
+            'X-Webhook-Signature' => PmoPaymosWebhook::sign($sandboxBody, 'whsec_test_txp_only', $now),
+        ],
+        $now
+    );
+    assertSame(200, $okSbxResp['status'], 'whsec_test_* standalone accepts is_test=true with 200');
+
+    // savePrefsSubmission atomically rejects conflicting pk_live_* + whsec_test_*
+    $prefsPlugin = new PmoPaymosPlugin([
+        'pmo_paymos_api_key'        => 'pk_test_keep',
+        'pmo_paymos_webhook_secret' => 'whsec_test_keep',
+    ]);
+    $conflictSave = $prefsPlugin->savePrefsSubmission([
+        'pmo_paymos_api_key'        => 'pk_live_conflict',
+        'pmo_paymos_webhook_secret' => '',
+    ], static fn(): bool => true);
+    assertFalse($conflictSave['ok'], 'savePrefsSubmission rejects pk_live_* against stored whsec_test_*');
+    assertSame('pk_test_keep', $prefsPlugin->getPref('pmo_paymos_api_key'), 'stored api_key untouched on env conflict');
+});
+
 runTest('publish.php lifecycle: pre=1 suppresses handle_lastmod without exiting; order=5 companion receives pmo_paymos.webhook at pre=0', static function (): void {
     $pluginPath = var_export(__DIR__ . '/../pmo_paymos.php', true);
 
